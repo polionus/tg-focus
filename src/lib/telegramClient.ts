@@ -2,7 +2,14 @@ import QRCode from 'qrcode';
 import { Api, TelegramClient } from 'telegram';
 import { Logger, LogLevel } from 'telegram/extensions/Logger';
 import { StringSession } from 'telegram/sessions';
-import type { AuthStatus, AuthUser, DialogItem, DialogKind, MessageItem } from '../types';
+import type {
+  AuthStatus,
+  AuthUser,
+  DialogItem,
+  DialogKind,
+  MessageItem,
+} from '../types';
+import { computeSrpPasswordCheck } from './srp';
 import { clearChatTriageLocally, getEffectiveTriage } from './triageStore';
 
 const CREDS_KEY = 'tg_focus_creds_v1';
@@ -137,6 +144,15 @@ function isDialogMuted(dialog: Api.Dialog | undefined): boolean {
   return false;
 }
 
+function getErrorCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return '';
+  if ('errorMessage' in err && typeof (err as { errorMessage?: unknown }).errorMessage === 'string') {
+    return (err as { errorMessage: string }).errorMessage;
+  }
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
 class BrowserTelegramService {
   private client: TelegramClient | null = null;
   private me: AuthUser | null = null;
@@ -151,9 +167,10 @@ class BrowserTelegramService {
     error: null,
   };
 
-  private pendingPasswordResolve: ((pw: string) => void) | null = null;
-  private pendingPasswordReject: ((err: Error) => void) | null = null;
-  private qrInFlight = false;
+  private initPromise: Promise<AuthStatus> | null = null;
+  private authRunId = 0;
+  private wakeQrWaiter: (() => void) | null = null;
+  private qrEventHandler: ((update: Api.TypeUpdate) => void) | null = null;
 
   subscribe(listener: (status: AuthStatus) => void): () => void {
     this.listeners.add(listener);
@@ -175,7 +192,13 @@ class BrowserTelegramService {
     return this.status;
   }
 
-  async init(): Promise<AuthStatus> {
+  init(): Promise<AuthStatus> {
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this._doInit();
+    return this.initPromise;
+  }
+
+  private async _doInit(): Promise<AuthStatus> {
     const creds = loadCreds();
     if (!creds) {
       return this.emit({
@@ -239,6 +262,23 @@ class BrowserTelegramService {
     });
   }
 
+  private cancelActiveQr(): void {
+    this.authRunId += 1;
+    if (this.wakeQrWaiter) {
+      const wake = this.wakeQrWaiter;
+      this.wakeQrWaiter = null;
+      wake();
+    }
+    if (this.client && this.qrEventHandler) {
+      try {
+        this.client.removeEventHandler(this.qrEventHandler, undefined as never);
+      } catch {
+        // Ignore handler cleanup issues
+      }
+      this.qrEventHandler = null;
+    }
+  }
+
   private async ensureConnectedClient(
     creds: StoredCreds,
     sessionStr: string
@@ -267,6 +307,117 @@ class BrowserTelegramService {
     return client;
   }
 
+  private async finishAuthorization(
+    client: TelegramClient,
+    userHint?: Api.TypeUser
+  ): Promise<void> {
+    this.cancelActiveQr();
+
+    const savedSession = String(client.session.save() ?? '');
+    if (savedSession) {
+      saveSessionString(savedSession);
+    }
+
+    let meUser: Api.User | null =
+      userHint instanceof Api.User ? userHint : null;
+    if (!meUser) {
+      const fetched = await client.getMe();
+      if (fetched instanceof Api.User) {
+        meUser = fetched;
+      }
+    }
+
+    this.me = {
+      id: meUser ? meUser.id.toString() : 'me',
+      name: meUser ? getEntityDisplayName(meUser) : 'Telegram User',
+      username: meUser?.username ?? null,
+    };
+
+    this.emit({
+      state: 'authorized',
+      has_credentials: true,
+      me: this.me,
+      qr_data_url: null,
+      error: null,
+    });
+  }
+
+  private async handleExportResult(
+    client: TelegramClient,
+    result: Api.auth.TypeLoginToken,
+    runId: number
+  ): Promise<'continue' | 'done'> {
+    if (this.authRunId !== runId) return 'done';
+
+    if (
+      result instanceof Api.auth.LoginTokenSuccess &&
+      result.authorization instanceof Api.auth.Authorization
+    ) {
+      await this.finishAuthorization(client, result.authorization.user);
+      return 'done';
+    }
+
+    if (result instanceof Api.auth.LoginTokenMigrateTo) {
+      await client._switchDC(result.dcId);
+      const migrated = await client.invoke(
+        new Api.auth.ImportLoginToken({ token: result.token })
+      );
+      if (
+        migrated instanceof Api.auth.LoginTokenSuccess &&
+        migrated.authorization instanceof Api.auth.Authorization
+      ) {
+        await this.finishAuthorization(client, migrated.authorization.user);
+        return 'done';
+      }
+      throw new Error('Unexpected response while migrating Telegram login DC.');
+    }
+
+    if (result instanceof Api.auth.LoginToken) {
+      const tokenB64 = toBase64Url(result.token);
+      const url = `tg://login?token=${tokenB64}`;
+      const dataUrl = await QRCode.toDataURL(url, {
+        width: 240,
+        margin: 2,
+        color: { dark: '#000000', light: '#ffffff' },
+      });
+      if (this.authRunId !== runId || this.status.state !== 'qr_waiting') {
+        return 'done';
+      }
+      this.emit({
+        state: 'qr_waiting',
+        qr_data_url: dataUrl,
+        error: null,
+      });
+      return 'continue';
+    }
+
+    return 'continue';
+  }
+
+  private waitForScanOrExpiry(ms: number, runId: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (this.authRunId !== runId) {
+        resolve();
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        if (this.wakeQrWaiter === finish) {
+          this.wakeQrWaiter = null;
+        }
+        resolve();
+      }, ms);
+
+      const finish = () => {
+        window.clearTimeout(timer);
+        if (this.wakeQrWaiter === finish) {
+          this.wakeQrWaiter = null;
+        }
+        resolve();
+      };
+      this.wakeQrWaiter = finish;
+    });
+  }
+
   async saveCredentialsAndStartQr(
     apiId: number,
     apiHash: string
@@ -277,14 +428,15 @@ class BrowserTelegramService {
   }
 
   async startQrLogin(): Promise<void> {
-    if (this.qrInFlight) return;
     const creds = loadCreds();
     if (!creds) {
       this.emit({ state: 'needs_credentials', has_credentials: false });
       return;
     }
 
-    this.qrInFlight = true;
+    this.cancelActiveQr();
+    const runId = this.authRunId;
+
     this.emit({
       state: 'qr_waiting',
       has_credentials: true,
@@ -294,108 +446,134 @@ class BrowserTelegramService {
 
     try {
       const client = await this.ensureConnectedClient(creds, '');
+      if (this.authRunId !== runId) return;
 
-      const user = (await client.signInUserWithQrCode(
-        { apiId: creds.apiId, apiHash: creds.apiHash },
-        {
-          qrCode: async (code) => {
-            const tokenB64 = toBase64Url(code.token);
-            const url = `tg://login?token=${tokenB64}`;
-            const dataUrl = await QRCode.toDataURL(url, {
-              width: 240,
-              margin: 2,
-              color: { dark: '#000000', light: '#ffffff' },
-            });
-            this.emit({
-              state: 'qr_waiting',
-              qr_data_url: dataUrl,
-              error: null,
-            });
-          },
-          password: async () => {
+      const onUpdate = (update: Api.TypeUpdate) => {
+        if (this.authRunId !== runId) return;
+        if (update instanceof Api.UpdateLoginToken) {
+          this.wakeQrWaiter?.();
+        }
+      };
+      this.qrEventHandler = onUpdate;
+      client.addEventHandler(onUpdate);
+
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        if (this.authRunId !== runId || this.status.state !== 'qr_waiting') {
+          return;
+        }
+
+        try {
+          const result = await client.invoke(
+            new Api.auth.ExportLoginToken({
+              apiId: creds.apiId,
+              apiHash: creds.apiHash,
+              exceptIds: [],
+            })
+          );
+
+          const outcome = await this.handleExportResult(client, result, runId);
+          if (outcome === 'done') return;
+
+          const expiresMs =
+            result instanceof Api.auth.LoginToken && result.expires
+              ? Math.max(5000, Math.min(28000, result.expires * 1000 - Date.now() - 1000))
+              : 25000;
+
+          await this.waitForScanOrExpiry(expiresMs, runId);
+        } catch (err) {
+          const code = getErrorCode(err);
+          if (/SESSION_PASSWORD_NEEDED/i.test(code)) {
+            this.cancelActiveQr();
             this.emit({
               state: 'needs_2fa',
               qr_data_url: null,
               error: null,
             });
-            return new Promise<string>((resolve, reject) => {
-              this.pendingPasswordResolve = resolve;
-              this.pendingPasswordReject = reject;
-            });
-          },
-          onError: async (err) => {
-            const msg = err?.message || 'Telegram authentication error.';
-            if (/PASSWORD_HASH_INVALID/i.test(msg)) {
-              this.emit({
-                state: 'needs_2fa',
-                error: 'Invalid 2FA cloud password. Please try again.',
-              });
-              return false;
-            }
-            if (/AUTH_USER_CANCEL/i.test(msg)) {
-              return true;
-            }
-            this.emit({
-              state: 'needs_login',
-              qr_data_url: null,
-              error: msg,
-            });
-            return true;
-          },
+            return;
+          }
+          throw err;
         }
-      )) as Api.User;
+      }
 
-      const savedSession = String(client.session.save() ?? '');
-      saveSessionString(savedSession);
-
-      this.me = {
-        id: user.id.toString(),
-        name: getEntityDisplayName(user),
-        username: user.username ?? null,
-      };
-      this.emit({
-        state: 'authorized',
-        has_credentials: true,
-        me: this.me,
-        qr_data_url: null,
-        error: null,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'QR login failed.';
-      if (!/AUTH_USER_CANCEL/i.test(msg)) {
+      if (this.authRunId === runId && this.status.state === 'qr_waiting') {
+        this.cancelActiveQr();
         this.emit({
           state: 'needs_login',
           qr_data_url: null,
-          error: msg,
+          error: 'QR code expired. Click Generate QR code to try again.',
         });
       }
-    } finally {
-      this.qrInFlight = false;
-      this.pendingPasswordResolve = null;
-      this.pendingPasswordReject = null;
+    } catch (err) {
+      if (this.authRunId !== runId) return;
+      const code = getErrorCode(err);
+      if (/SESSION_PASSWORD_NEEDED/i.test(code)) {
+        this.cancelActiveQr();
+        this.emit({
+          state: 'needs_2fa',
+          qr_data_url: null,
+          error: null,
+        });
+        return;
+      }
+      this.cancelActiveQr();
+      this.emit({
+        state: 'needs_login',
+        qr_data_url: null,
+        error: code || 'QR login failed.',
+      });
     }
   }
 
-  submitTwoFactorPassword(password: string): void {
-    if (!this.pendingPasswordResolve) return;
-    const resolve = this.pendingPasswordResolve;
-    this.pendingPasswordResolve = null;
-    this.pendingPasswordReject = null;
-    resolve(password);
+  async submitTwoFactorPassword(password: string): Promise<void> {
+    const client = this.client;
+    if (!client) {
+      this.emit({
+        state: 'needs_login',
+        qr_data_url: null,
+        error: 'Connection was reset. Please scan a fresh QR code.',
+      });
+      return;
+    }
+
+    // Ensure no QR timer is still active
+    this.cancelActiveQr();
+    this.emit({ error: null });
+
+    try {
+      const passwordInfo = await client.invoke(new Api.account.GetPassword());
+      const srpCheck = await computeSrpPasswordCheck(passwordInfo, password);
+      const authResult = await client.invoke(
+        new Api.auth.CheckPassword({ password: srpCheck })
+      );
+
+      const user =
+        authResult instanceof Api.auth.Authorization
+          ? authResult.user
+          : undefined;
+      await this.finishAuthorization(client, user);
+    } catch (err) {
+      const code = getErrorCode(err);
+      if (/PASSWORD_HASH_INVALID/i.test(code)) {
+        this.emit({
+          state: 'needs_2fa',
+          error: 'Incorrect 2FA cloud password. Please try again.',
+        });
+        return;
+      }
+      // Stay on the 2FA screen and show the exact error instead of jumping back to QR
+      this.emit({
+        state: 'needs_2fa',
+        error: code || 'Could not verify 2FA password. Please try again.',
+      });
+    }
   }
 
   async changeCredentials(): Promise<void> {
-    if (this.pendingPasswordReject) {
-      this.pendingPasswordReject(new Error('AUTH_USER_CANCEL'));
-    }
-    this.qrInFlight = false;
     await this.logout(true);
   }
 
   async logout(clearCredentials = false): Promise<void> {
-    if (this.pendingPasswordReject) {
-      this.pendingPasswordReject(new Error('AUTH_USER_CANCEL'));
-    }
+    this.cancelActiveQr();
     if (this.client) {
       try {
         await this.client.disconnect();

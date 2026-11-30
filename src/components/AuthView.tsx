@@ -20,9 +20,9 @@ export function AuthView({ status }: AuthViewProps) {
   const [apiHash, setApiHash] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  // Auto-start QR generation when credentials exist and login is needed without error
   useEffect(() => {
     if (status.state === 'needs_login' && !status.error) {
       void telegramService.startQrLogin();
@@ -58,12 +58,17 @@ export function AuthView({ status }: AuthViewProps) {
     void telegramService.startQrLogin();
   };
 
-  const handleTwoFactor = (e: FormEvent) => {
+  const handleTwoFactor = async (e: FormEvent) => {
     e.preventDefault();
-    if (!password) return;
+    if (!password || unlocking) return;
     setLocalError(null);
-    telegramService.submitTwoFactorPassword(password);
-    setPassword('');
+    setUnlocking(true);
+    try {
+      await telegramService.submitTwoFactorPassword(password);
+      setPassword('');
+    } finally {
+      setUnlocking(false);
+    }
   };
 
   const displayError = localError || status.error;
@@ -190,12 +195,32 @@ export function AuthView({ status }: AuthViewProps) {
                 placeholder="Enter your 2FA password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                disabled={unlocking}
                 autoFocus
                 required
               />
             </label>
-            <button type="submit" className="btn btn-primary">
-              Unlock Session
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={!password || unlocking}
+            >
+              {unlocking ? (
+                <>
+                  <Loader2 size={15} className="spin" />
+                  <span>Unlocking...</span>
+                </>
+              ) : (
+                'Unlock Session'
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={handleRestartQr}
+              disabled={unlocking}
+            >
+              Back to QR login
             </button>
           </form>
         )}
