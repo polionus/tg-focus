@@ -1,0 +1,23 @@
+[project]
+name = "tg-focus"
+version = "1.0.0"
+description = "A calm, distraction-free local Telegram triage frontend with invisible previews, duration/type filters, and local snooze/done state."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "telethon>=1.37.0",
+    "python-dotenv>=1.0.1",
+    "qrcode[pil]>=8.0",
+    "pydantic>=2.9.0",
+]
+
+[project.scripts]
+tg-focus = "backend.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend"]
