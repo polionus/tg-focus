@@ -184,10 +184,7 @@ export function AuthView({ status }: AuthViewProps) {
               <span>Two-Step Verification</span>
             </div>
             <label className="field-group">
-              <span>
-                Telegram Cloud Password
-                {status.password_hint ? ` (Hint: ${status.password_hint})` : ''}
-              </span>
+              <span>Telegram Cloud Password</span>
               <input
                 type="password"
                 placeholder="Enter your 2FA password"

@@ -148,7 +148,6 @@ class BrowserTelegramService {
     has_credentials: false,
     me: null,
     qr_data_url: null,
-    password_hint: null,
     error: null,
   };
 
@@ -184,7 +183,6 @@ class BrowserTelegramService {
         has_credentials: false,
         me: null,
         qr_data_url: null,
-        password_hint: null,
         error: null,
       });
     }
@@ -196,7 +194,6 @@ class BrowserTelegramService {
         has_credentials: true,
         me: null,
         qr_data_url: null,
-        password_hint: null,
         error: null,
       });
     }
@@ -216,7 +213,6 @@ class BrowserTelegramService {
           has_credentials: true,
           me: this.me,
           qr_data_url: null,
-          password_hint: null,
           error: null,
         });
       }
@@ -229,7 +225,6 @@ class BrowserTelegramService {
         has_credentials: true,
         me: null,
         qr_data_url: null,
-        password_hint: null,
         error: message,
       });
     }
@@ -240,7 +235,6 @@ class BrowserTelegramService {
       has_credentials: true,
       me: null,
       qr_data_url: null,
-      password_hint: null,
       error: null,
     });
   }
@@ -295,7 +289,6 @@ class BrowserTelegramService {
       state: 'qr_waiting',
       has_credentials: true,
       qr_data_url: null,
-      password_hint: null,
       error: null,
     });
 
@@ -319,11 +312,10 @@ class BrowserTelegramService {
               error: null,
             });
           },
-          password: async (hint) => {
+          password: async () => {
             this.emit({
               state: 'needs_2fa',
               qr_data_url: null,
-              password_hint: hint ?? null,
               error: null,
             });
             return new Promise<string>((resolve, reject) => {
@@ -366,7 +358,6 @@ class BrowserTelegramService {
         has_credentials: true,
         me: this.me,
         qr_data_url: null,
-        password_hint: null,
         error: null,
       });
     } catch (err) {
@@ -426,7 +417,6 @@ class BrowserTelegramService {
       has_credentials: hasCreds,
       me: null,
       qr_data_url: null,
-      password_hint: null,
       error: null,
     });
   }

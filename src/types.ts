@@ -17,7 +17,6 @@ export interface AuthStatus {
   has_credentials: boolean;
   me: AuthUser | null;
   qr_data_url: string | null;
-  password_hint: string | null;
   error: string | null;
 }
 
