@@ -1,0 +1,615 @@
+import QRCode from 'qrcode';
+import { Api, TelegramClient } from 'telegram';
+import { Logger, LogLevel } from 'telegram/extensions/Logger';
+import { StringSession } from 'telegram/sessions';
+import type { AuthStatus, AuthUser, DialogItem, DialogKind, MessageItem } from '../types';
+import { clearChatTriageLocally, getEffectiveTriage } from './triageStore';
+
+const CREDS_KEY = 'tg_focus_creds_v1';
+const SESSION_KEY = 'tg_focus_session_v1';
+
+interface StoredCreds {
+  apiId: number;
+  apiHash: string;
+}
+
+function loadCreds(): StoredCreds | null {
+  try {
+    const raw = localStorage.getItem(CREDS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredCreds>;
+    if (
+      typeof parsed.apiId === 'number' &&
+      parsed.apiId > 0 &&
+      typeof parsed.apiHash === 'string' &&
+      parsed.apiHash.length >= 8
+    ) {
+      return { apiId: parsed.apiId, apiHash: parsed.apiHash };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+function saveCreds(creds: StoredCreds): void {
+  localStorage.setItem(CREDS_KEY, JSON.stringify(creds));
+}
+
+function loadSessionString(): string {
+  try {
+    return localStorage.getItem(SESSION_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function saveSessionString(value: string): void {
+  if (value) {
+    localStorage.setItem(SESSION_KEY, value);
+  } else {
+    localStorage.removeItem(SESSION_KEY);
+  }
+}
+
+function toBase64Url(token: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < token.length; i += 1) {
+    binary += String.fromCharCode(token[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function formatDurationSec(seconds: number | undefined): string {
+  if (!seconds || seconds <= 0) return '';
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function describeMedia(msg: Api.Message | undefined): string | null {
+  const media = msg?.media;
+  if (!media || media instanceof Api.MessageMediaWebPage) return null;
+  if (media instanceof Api.MessageMediaPhoto) return 'Photo';
+  if (media instanceof Api.MessageMediaContact) {
+    const name = [media.firstName, media.lastName].filter(Boolean).join(' ').trim();
+    return name ? `Contact: ${name}` : 'Contact';
+  }
+  if (media instanceof Api.MessageMediaPoll) {
+    const q =
+      typeof media.poll?.question === 'string'
+        ? media.poll.question
+        : media.poll?.question?.text;
+    return q ? `Poll: ${q}` : 'Poll';
+  }
+  if (media instanceof Api.MessageMediaGeo || media instanceof Api.MessageMediaGeoLive) {
+    return 'Location';
+  }
+  if (media instanceof Api.MessageMediaDocument && media.document instanceof Api.Document) {
+    let filename: string | null = null;
+    for (const attr of media.document.attributes ?? []) {
+      if (attr instanceof Api.DocumentAttributeSticker) {
+        return attr.alt ? `Sticker ${attr.alt}` : 'Sticker';
+      }
+      if (attr instanceof Api.DocumentAttributeAudio) {
+        const dur = formatDurationSec(attr.duration);
+        if (attr.voice) return dur ? `Voice note (${dur})` : 'Voice note';
+        return attr.title ? `Audio: ${attr.title}` : dur ? `Audio (${dur})` : 'Audio';
+      }
+      if (attr instanceof Api.DocumentAttributeVideo) {
+        const dur = formatDurationSec(attr.duration);
+        if (attr.roundMessage) return dur ? `Video note (${dur})` : 'Video note';
+        return dur ? `Video (${dur})` : 'Video';
+      }
+      if (attr instanceof Api.DocumentAttributeFilename) {
+        filename = attr.fileName;
+      }
+    }
+    return filename ? `File: ${filename}` : 'Attachment';
+  }
+  return 'Media';
+}
+
+function getEntityDisplayName(entity: unknown): string {
+  if (!entity || typeof entity !== 'object') return 'Unknown';
+  if (entity instanceof Api.User) {
+    const full = [entity.firstName, entity.lastName].filter(Boolean).join(' ').trim();
+    return full || entity.username || 'User';
+  }
+  if ('title' in entity && typeof (entity as { title?: unknown }).title === 'string') {
+    return (entity as { title: string }).title || 'Chat';
+  }
+  return 'Unknown';
+}
+
+function isDialogMuted(dialog: Api.Dialog | undefined): boolean {
+  const settings = dialog?.notifySettings;
+  if (!settings) return false;
+  if (settings.silent) return true;
+  if (typeof settings.muteUntil === 'number') {
+    return settings.muteUntil * 1000 > Date.now();
+  }
+  return false;
+}
+
+class BrowserTelegramService {
+  private client: TelegramClient | null = null;
+  private me: AuthUser | null = null;
+  private inputEntities = new Map<string, Api.TypeInputPeer>();
+  private listeners = new Set<(status: AuthStatus) => void>();
+
+  private status: AuthStatus = {
+    state: 'booting',
+    has_credentials: false,
+    me: null,
+    qr_data_url: null,
+    password_hint: null,
+    error: null,
+  };
+
+  private pendingPasswordResolve: ((pw: string) => void) | null = null;
+  private pendingPasswordReject: ((err: Error) => void) | null = null;
+  private qrInFlight = false;
+
+  subscribe(listener: (status: AuthStatus) => void): () => void {
+    this.listeners.add(listener);
+    listener(this.status);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(patch: Partial<AuthStatus>): AuthStatus {
+    this.status = { ...this.status, ...patch };
+    for (const listener of this.listeners) {
+      listener(this.status);
+    }
+    return this.status;
+  }
+
+  getStatus(): AuthStatus {
+    return this.status;
+  }
+
+  async init(): Promise<AuthStatus> {
+    const creds = loadCreds();
+    if (!creds) {
+      return this.emit({
+        state: 'needs_credentials',
+        has_credentials: false,
+        me: null,
+        qr_data_url: null,
+        password_hint: null,
+        error: null,
+      });
+    }
+
+    const sessionStr = loadSessionString();
+    if (!sessionStr) {
+      return this.emit({
+        state: 'needs_login',
+        has_credentials: true,
+        me: null,
+        qr_data_url: null,
+        password_hint: null,
+        error: null,
+      });
+    }
+
+    try {
+      const client = await this.ensureConnectedClient(creds, sessionStr);
+      const authorized = await client.checkAuthorization();
+      if (authorized) {
+        const me = (await client.getMe()) as Api.User;
+        this.me = {
+          id: me.id.toString(),
+          name: getEntityDisplayName(me),
+          username: me.username ?? null,
+        };
+        return this.emit({
+          state: 'authorized',
+          has_credentials: true,
+          me: this.me,
+          qr_data_url: null,
+          password_hint: null,
+          error: null,
+        });
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not restore Telegram session.';
+      saveSessionString('');
+      return this.emit({
+        state: 'needs_login',
+        has_credentials: true,
+        me: null,
+        qr_data_url: null,
+        password_hint: null,
+        error: message,
+      });
+    }
+
+    saveSessionString('');
+    return this.emit({
+      state: 'needs_login',
+      has_credentials: true,
+      me: null,
+      qr_data_url: null,
+      password_hint: null,
+      error: null,
+    });
+  }
+
+  private async ensureConnectedClient(
+    creds: StoredCreds,
+    sessionStr: string
+  ): Promise<TelegramClient> {
+    if (this.client) {
+      try {
+        await this.client.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.client = null;
+    }
+
+    const client = new TelegramClient(
+      new StringSession(sessionStr),
+      creds.apiId,
+      creds.apiHash,
+      {
+        connectionRetries: 5,
+        useWSS: true,
+        baseLogger: new Logger(LogLevel.NONE),
+      }
+    );
+    await client.connect();
+    this.client = client;
+    return client;
+  }
+
+  async saveCredentialsAndStartQr(
+    apiId: number,
+    apiHash: string
+  ): Promise<void> {
+    saveCreds({ apiId, apiHash: apiHash.trim() });
+    this.emit({ has_credentials: true, error: null });
+    await this.startQrLogin();
+  }
+
+  async startQrLogin(): Promise<void> {
+    if (this.qrInFlight) return;
+    const creds = loadCreds();
+    if (!creds) {
+      this.emit({ state: 'needs_credentials', has_credentials: false });
+      return;
+    }
+
+    this.qrInFlight = true;
+    this.emit({
+      state: 'qr_waiting',
+      has_credentials: true,
+      qr_data_url: null,
+      password_hint: null,
+      error: null,
+    });
+
+    try {
+      const client = await this.ensureConnectedClient(creds, '');
+
+      const user = (await client.signInUserWithQrCode(
+        { apiId: creds.apiId, apiHash: creds.apiHash },
+        {
+          qrCode: async (code) => {
+            const tokenB64 = toBase64Url(code.token);
+            const url = `tg://login?token=${tokenB64}`;
+            const dataUrl = await QRCode.toDataURL(url, {
+              width: 240,
+              margin: 2,
+              color: { dark: '#000000', light: '#ffffff' },
+            });
+            this.emit({
+              state: 'qr_waiting',
+              qr_data_url: dataUrl,
+              error: null,
+            });
+          },
+          password: async (hint) => {
+            this.emit({
+              state: 'needs_2fa',
+              qr_data_url: null,
+              password_hint: hint ?? null,
+              error: null,
+            });
+            return new Promise<string>((resolve, reject) => {
+              this.pendingPasswordResolve = resolve;
+              this.pendingPasswordReject = reject;
+            });
+          },
+          onError: async (err) => {
+            const msg = err?.message || 'Telegram authentication error.';
+            if (/PASSWORD_HASH_INVALID/i.test(msg)) {
+              this.emit({
+                state: 'needs_2fa',
+                error: 'Invalid 2FA cloud password. Please try again.',
+              });
+              return false;
+            }
+            if (/AUTH_USER_CANCEL/i.test(msg)) {
+              return true;
+            }
+            this.emit({
+              state: 'needs_login',
+              qr_data_url: null,
+              error: msg,
+            });
+            return true;
+          },
+        }
+      )) as Api.User;
+
+      const savedSession = String(client.session.save() ?? '');
+      saveSessionString(savedSession);
+
+      this.me = {
+        id: user.id.toString(),
+        name: getEntityDisplayName(user),
+        username: user.username ?? null,
+      };
+      this.emit({
+        state: 'authorized',
+        has_credentials: true,
+        me: this.me,
+        qr_data_url: null,
+        password_hint: null,
+        error: null,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'QR login failed.';
+      if (!/AUTH_USER_CANCEL/i.test(msg)) {
+        this.emit({
+          state: 'needs_login',
+          qr_data_url: null,
+          error: msg,
+        });
+      }
+    } finally {
+      this.qrInFlight = false;
+      this.pendingPasswordResolve = null;
+      this.pendingPasswordReject = null;
+    }
+  }
+
+  submitTwoFactorPassword(password: string): void {
+    if (!this.pendingPasswordResolve) return;
+    const resolve = this.pendingPasswordResolve;
+    this.pendingPasswordResolve = null;
+    this.pendingPasswordReject = null;
+    resolve(password);
+  }
+
+  async changeCredentials(): Promise<void> {
+    if (this.pendingPasswordReject) {
+      this.pendingPasswordReject(new Error('AUTH_USER_CANCEL'));
+    }
+    this.qrInFlight = false;
+    await this.logout(true);
+  }
+
+  async logout(clearCredentials = false): Promise<void> {
+    if (this.pendingPasswordReject) {
+      this.pendingPasswordReject(new Error('AUTH_USER_CANCEL'));
+    }
+    if (this.client) {
+      try {
+        await this.client.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.client = null;
+    }
+    this.inputEntities.clear();
+    this.me = null;
+    saveSessionString('');
+    if (clearCredentials) {
+      localStorage.removeItem(CREDS_KEY);
+    }
+
+    const hasCreds = Boolean(loadCreds());
+    this.emit({
+      state: hasCreds ? 'needs_login' : 'needs_credentials',
+      has_credentials: hasCreds,
+      me: null,
+      qr_data_url: null,
+      password_hint: null,
+      error: null,
+    });
+  }
+
+  private requireClient(): TelegramClient {
+    if (!this.client) {
+      throw new Error('Not connected to Telegram.');
+    }
+    return this.client;
+  }
+
+  async listDialogs(limit = 200): Promise<DialogItem[]> {
+    const client = this.requireClient();
+    const dialogs = await client.getDialogs({ limit });
+
+    const results: DialogItem[] = [];
+    for (const dialog of dialogs) {
+      const entity = dialog.entity;
+      const chatId = dialog.id?.toString();
+      if (!chatId) continue;
+
+      if (dialog.inputEntity) {
+        this.inputEntities.set(chatId, dialog.inputEntity);
+      }
+
+      let kind: DialogKind = 'other';
+      let username: string | null = null;
+      let title = dialog.title || dialog.name || chatId;
+
+      if (entity instanceof Api.User) {
+        if (entity.self) {
+          kind = 'saved';
+        } else if (chatId === '777000') {
+          kind = 'system';
+        } else if (entity.bot) {
+          kind = 'bot';
+        } else if (entity.deleted) {
+          kind = 'deleted';
+        } else {
+          kind = 'human';
+        }
+        username = entity.username ?? null;
+        title = getEntityDisplayName(entity);
+      } else if (entity instanceof Api.Chat || entity instanceof Api.ChatForbidden) {
+        kind = 'group';
+        title = entity.title || 'Group';
+      } else if (entity instanceof Api.Channel || entity instanceof Api.ChannelForbidden) {
+        const isMegagroup =
+          entity instanceof Api.Channel ? Boolean(entity.megagroup) : false;
+        kind = isMegagroup ? 'group' : 'channel';
+        username = entity instanceof Api.Channel ? entity.username ?? null : null;
+        title = entity.title || 'Channel';
+      }
+
+      const msg = dialog.message;
+      const lastMessageId = msg?.id ?? null;
+      const lastMessageDate = msg?.date
+        ? new Date(msg.date * 1000).toISOString()
+        : null;
+      const lastSenderIsMe = Boolean(msg?.out);
+      const mediaLabel = describeMedia(msg);
+      const rawText = (msg?.message ?? '').trim();
+
+      let preview = '';
+      if (rawText && mediaLabel) {
+        preview = `[${mediaLabel}] ${rawText}`;
+      } else if (rawText) {
+        preview = rawText;
+      } else if (mediaLabel) {
+        preview = `[${mediaLabel}]`;
+      }
+
+      const unreadCount = dialog.unreadCount ?? 0;
+      const waitingOnMe = unreadCount > 0 || (Boolean(msg) && !lastSenderIsMe);
+      const triage = getEffectiveTriage(chatId, lastMessageId);
+
+      results.push({
+        chat_id: chatId,
+        title,
+        username,
+        kind,
+        unread_count: unreadCount,
+        waiting_on_me: waitingOnMe,
+        last_sender_is_me: lastSenderIsMe,
+        last_message_id: lastMessageId,
+        last_message_date: lastMessageDate,
+        last_message_preview: preview.slice(0, 220),
+        archived: Boolean(dialog.archived),
+        muted: isDialogMuted(dialog.dialog),
+        pinned: Boolean(dialog.pinned),
+        triage_status: triage?.status ?? null,
+        snoozed_until: triage?.snoozed_until ?? null,
+      });
+    }
+
+    return results;
+  }
+
+  /** Strictly read-only fetch. NEVER calls markAsRead (zero read receipts). */
+  async getMessagesInvisible(chatId: string, limit = 30): Promise<MessageItem[]> {
+    const client = this.requireClient();
+    const peer = this.inputEntities.get(chatId) ?? chatId;
+    const fetched = await client.getMessages(peer, { limit });
+
+    const byId = new Map<number, Api.Message>();
+    for (const msg of fetched) {
+      if (msg) byId.set(msg.id, msg);
+    }
+
+    const chronological = [...fetched].reverse();
+    const items: MessageItem[] = [];
+
+    for (const msg of chronological) {
+      if (!msg) continue;
+      let senderName = '';
+      try {
+        const sender = await msg.getSender();
+        senderName = getEntityDisplayName(sender);
+      } catch {
+        senderName = '';
+      }
+
+      const replyToId =
+        msg.replyTo && 'replyToMsgId' in msg.replyTo
+          ? (msg.replyTo.replyToMsgId ?? null)
+          : null;
+      let replyPreview: string | null = null;
+      if (replyToId && byId.has(replyToId)) {
+        const replied = byId.get(replyToId)!;
+        const text = (replied.message ?? '').trim();
+        replyPreview = text.slice(0, 90) || describeMedia(replied);
+      }
+
+      items.push({
+        id: msg.id,
+        date: msg.date ? new Date(msg.date * 1000).toISOString() : null,
+        text: msg.message ?? '',
+        is_me: Boolean(msg.out),
+        sender_name: senderName,
+        media_label: describeMedia(msg),
+        reply_to_id: replyToId,
+        reply_preview: replyPreview,
+      });
+    }
+
+    return items;
+  }
+
+  async sendReply(
+    chatId: string,
+    text: string,
+    replyTo?: number | null
+  ): Promise<MessageItem> {
+    const client = this.requireClient();
+    const cleaned = text.trim();
+    if (!cleaned) throw new Error('Message cannot be empty.');
+    const peer = this.inputEntities.get(chatId) ?? chatId;
+
+    const sent = await client.sendMessage(peer, {
+      message: cleaned,
+      replyTo: replyTo ?? undefined,
+    });
+    clearChatTriageLocally(chatId);
+
+    return {
+      id: sent.id,
+      date: sent.date
+        ? new Date(sent.date * 1000).toISOString()
+        : new Date().toISOString(),
+      text: sent.message ?? cleaned,
+      is_me: true,
+      sender_name: this.me?.name ?? 'You',
+      media_label: null,
+      reply_to_id: replyTo ?? null,
+      reply_preview: null,
+    };
+  }
+
+  async markChatRead(chatId: string): Promise<void> {
+    const client = this.requireClient();
+    const peer = this.inputEntities.get(chatId) ?? chatId;
+    await client.markAsRead(peer);
+  }
+}
+
+export const telegramService = new BrowserTelegramService();

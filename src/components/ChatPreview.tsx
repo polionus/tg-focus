@@ -23,17 +23,17 @@ import {
   X,
 } from 'lucide-react';
 import type { DialogItem, MessageItem } from '../types';
+import { telegramService } from '../lib/telegramClient';
 import {
-  fetchMessagesInvisible,
-  markChatRead,
-  sendReply,
-  updateChatTriage,
-} from '../lib/api';
+  clearChatTriageLocally,
+  markChatDoneLocally,
+  snoozeChatLocally,
+} from '../lib/triageStore';
 import { getAvatarStyle, getInitials } from '../lib/avatar';
 
 interface ChatPreviewProps {
   dialog: DialogItem;
-  onDialogPatched: (chatId: number, patch: Partial<DialogItem>) => void;
+  onDialogPatched: (chatId: string, patch: Partial<DialogItem>) => void;
 }
 
 function buildSnoozeIso(hoursFromNow: number): string {
@@ -104,7 +104,6 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
 
   const avatarStyle = useMemo(() => getAvatarStyle(dialog.chat_id), [dialog.chat_id]);
 
-  // Close snooze menu on outside click
   useEffect(() => {
     if (!snoozeOpen) return;
     const onClick = (e: MouseEvent) => {
@@ -116,7 +115,6 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
     return () => window.removeEventListener('mousedown', onClick);
   }, [snoozeOpen]);
 
-  // Auto-resize composer textarea cleanly
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -132,7 +130,8 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
     setSnoozeOpen(false);
     setStatusNotice(null);
 
-    fetchMessagesInvisible(dialog.chat_id, 30)
+    telegramService
+      .getMessagesInvisible(dialog.chat_id, 30)
       .then((items) => {
         if (!cancelled) setMessages(items);
       })
@@ -169,7 +168,11 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
     setSending(true);
     setError(null);
     try {
-      const sent = await sendReply(dialog.chat_id, cleaned, replyTo?.id ?? null);
+      const sent = await telegramService.sendReply(
+        dialog.chat_id,
+        cleaned,
+        replyTo?.id ?? null
+      );
       setMessages((prev) => [...prev, sent]);
       setDraft('');
       setReplyTo(null);
@@ -197,59 +200,41 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
     }
   };
 
-  const handleMarkDone = async () => {
-    try {
-      const latestId =
-        messages.length > 0
-          ? messages[messages.length - 1].id
-          : dialog.last_message_id;
-      await updateChatTriage(dialog.chat_id, {
-        action: 'done',
-        last_message_id: latestId,
-      });
-      onDialogPatched(dialog.chat_id, {
-        triage_status: 'done',
-        snoozed_until: null,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to mark done.');
-    }
+  const handleMarkDone = () => {
+    const latestId =
+      messages.length > 0
+        ? messages[messages.length - 1].id
+        : dialog.last_message_id;
+    markChatDoneLocally(dialog.chat_id, latestId);
+    onDialogPatched(dialog.chat_id, {
+      triage_status: 'done',
+      snoozed_until: null,
+    });
   };
 
-  const handleSnooze = async (hours: number) => {
+  const handleSnooze = (hours: number) => {
     setSnoozeOpen(false);
-    try {
-      const until = buildSnoozeIso(hours);
-      await updateChatTriage(dialog.chat_id, {
-        action: 'snooze',
-        snoozed_until: until,
-      });
-      onDialogPatched(dialog.chat_id, {
-        triage_status: 'snoozed',
-        snoozed_until: until,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to snooze chat.');
-    }
+    const until = buildSnoozeIso(hours);
+    snoozeChatLocally(dialog.chat_id, until);
+    onDialogPatched(dialog.chat_id, {
+      triage_status: 'snoozed',
+      snoozed_until: until,
+    });
   };
 
-  const handleReturnToInbox = async () => {
-    try {
-      await updateChatTriage(dialog.chat_id, { action: 'clear' });
-      onDialogPatched(dialog.chat_id, {
-        triage_status: null,
-        snoozed_until: null,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to restore chat.');
-    }
+  const handleReturnToInbox = () => {
+    clearChatTriageLocally(dialog.chat_id);
+    onDialogPatched(dialog.chat_id, {
+      triage_status: null,
+      snoozed_until: null,
+    });
   };
 
   const handleMarkReadOnTelegram = async () => {
     if (markingRead) return;
     setMarkingRead(true);
     try {
-      await markChatRead(dialog.chat_id);
+      await telegramService.markChatRead(dialog.chat_id);
       onDialogPatched(dialog.chat_id, {
         unread_count: 0,
         waiting_on_me: !dialog.last_sender_is_me,
@@ -330,7 +315,7 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => void handleSnooze(24)}
+                  onClick={() => handleSnooze(24)}
                 >
                   <span>Tomorrow</span>
                   <span className="menu-hint">24h</span>
@@ -338,7 +323,7 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => void handleSnooze(72)}
+                  onClick={() => handleSnooze(72)}
                 >
                   <span>In 3 days</span>
                   <span className="menu-hint">72h</span>
@@ -346,7 +331,7 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => void handleSnooze(168)}
+                  onClick={() => handleSnooze(168)}
                 >
                   <span>Next week</span>
                   <span className="menu-hint">7d</span>

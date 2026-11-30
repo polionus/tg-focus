@@ -8,8 +8,12 @@ const AVATAR_PALETTES = [
   { bg: 'rgba(45, 212, 191, 0.15)', fg: '#5eead4', border: 'rgba(45, 212, 191, 0.26)' },
 ];
 
-export function getAvatarStyle(chatId: number) {
-  const index = Math.abs(chatId) % AVATAR_PALETTES.length;
+export function getAvatarStyle(chatId: string) {
+  let hash = 0;
+  for (let i = 0; i < chatId.length; i += 1) {
+    hash = (hash * 31 + chatId.charCodeAt(i)) | 0;
+  }
+  const index = Math.abs(hash) % AVATAR_PALETTES.length;
   return AVATAR_PALETTES[index];
 }
 

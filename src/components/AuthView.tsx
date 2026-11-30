@@ -9,50 +9,25 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { AuthStatus } from '../types';
-import {
-  fetchAuthStatus,
-  saveCredentials,
-  startQrLogin,
-  submitTwoFactor,
-} from '../lib/api';
+import { telegramService } from '../lib/telegramClient';
 
 interface AuthViewProps {
   status: AuthStatus;
-  onStatusChange: (next: AuthStatus) => void;
 }
 
-export function AuthView({ status, onStatusChange }: AuthViewProps) {
+export function AuthView({ status }: AuthViewProps) {
   const [apiId, setApiId] = useState('');
   const [apiHash, setApiHash] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  // Auto-start QR generation when credentials exist and login is needed
+  // Auto-start QR generation when credentials exist and login is needed without error
   useEffect(() => {
-    if (status.state === 'needs_login' && !busy && !status.error) {
-      setBusy(true);
-      startQrLogin()
-        .then(onStatusChange)
-        .catch((err) =>
-          setLocalError(err instanceof Error ? err.message : 'Failed to start QR login')
-        )
-        .finally(() => setBusy(false));
+    if (status.state === 'needs_login' && !status.error) {
+      void telegramService.startQrLogin();
     }
-  }, [status.state, status.error, busy, onStatusChange]);
-
-  // Poll auth status every 2s while waiting for QR scan (handles automatic QR rotation)
-  useEffect(() => {
-    if (status.state !== 'qr_waiting') return;
-    const id = window.setInterval(() => {
-      fetchAuthStatus()
-        .then(onStatusChange)
-        .catch(() => {
-          // Ignore transient poll errors
-        });
-    }, 2000);
-    return () => window.clearInterval(id);
-  }, [status.state, onStatusChange]);
+  }, [status.state, status.error]);
 
   const handleSaveCredentials = async (e: FormEvent) => {
     e.preventDefault();
@@ -61,45 +36,34 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
       setLocalError('API ID must be a positive integer.');
       return;
     }
+    if (apiHash.trim().length < 8) {
+      setLocalError('Please enter a valid 32-character API Hash.');
+      return;
+    }
     setBusy(true);
     setLocalError(null);
     try {
-      const next = await saveCredentials(numericId, apiHash.trim());
-      onStatusChange(next);
+      void telegramService.saveCredentialsAndStartQr(numericId, apiHash.trim());
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Failed to save credentials');
+      setLocalError(
+        err instanceof Error ? err.message : 'Failed to save credentials.'
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRestartQr = async () => {
-    setBusy(true);
+  const handleRestartQr = () => {
     setLocalError(null);
-    try {
-      const next = await startQrLogin();
-      onStatusChange(next);
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Failed to start QR login');
-    } finally {
-      setBusy(false);
-    }
+    void telegramService.startQrLogin();
   };
 
-  const handleTwoFactor = async (e: FormEvent) => {
+  const handleTwoFactor = (e: FormEvent) => {
     e.preventDefault();
     if (!password) return;
-    setBusy(true);
     setLocalError(null);
-    try {
-      const next = await submitTwoFactor(password);
-      setPassword('');
-      onStatusChange(next);
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Invalid password');
-    } finally {
-      setBusy(false);
-    }
+    telegramService.submitTwoFactorPassword(password);
+    setPassword('');
   };
 
   const displayError = localError || status.error;
@@ -115,7 +79,7 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
         <h1 className="auth-heading">A calmer inbox for Telegram.</h1>
         <p className="auth-subheading">
           Preview messages invisibly (no read receipts), filter to real people,
-          and snooze or clear stale threads locally.
+          and snooze or clear stale threads locally in your browser.
         </p>
 
         {displayError && <div className="error-pill">{displayError}</div>}
@@ -148,7 +112,7 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
               />
             </label>
             <button type="submit" className="btn btn-primary" disabled={busy}>
-              {busy ? <Loader2 size={15} className="spin" /> : 'Save & Generate QR'}
+              {busy ? <Loader2 size={15} className="spin" /> : 'Continue to QR Login'}
             </button>
             <p className="auth-help">
               Get these free from{' '}
@@ -159,7 +123,7 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
               >
                 my.telegram.org/apps <ExternalLink size={11} />
               </a>
-              . Saved locally in <code>.env</code> (never uploaded).
+              . Stored only in your browser&apos;s <code>localStorage</code>.
             </p>
           </form>
         )}
@@ -182,20 +146,19 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
                   </p>
                   <p className="qr-steps">
                     Open Telegram → <strong>Settings → Devices → Link Desktop Device</strong>.
-                    The QR code refreshes automatically while waiting.
+                    Refreshes automatically while waiting.
                   </p>
                 </div>
               </>
             ) : (
               <div className="qr-loading">
                 <Loader2 size={24} className="spin accent-icon" />
-                <p>Preparing live QR code...</p>
+                <p>Connecting directly to Telegram...</p>
                 {status.state === 'needs_login' && (
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
                     onClick={handleRestartQr}
-                    disabled={busy}
                   >
                     <RefreshCw size={13} />
                     Generate QR code
@@ -203,6 +166,14 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
                 )}
               </div>
             )}
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void telegramService.changeCredentials()}
+            >
+              Change API ID / Hash
+            </button>
           </div>
         )}
 
@@ -213,7 +184,10 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
               <span>Two-Step Verification</span>
             </div>
             <label className="field-group">
-              <span>Telegram Cloud Password</span>
+              <span>
+                Telegram Cloud Password
+                {status.password_hint ? ` (Hint: ${status.password_hint})` : ''}
+              </span>
               <input
                 type="password"
                 placeholder="Enter your 2FA password"
@@ -223,15 +197,15 @@ export function AuthView({ status, onStatusChange }: AuthViewProps) {
                 required
               />
             </label>
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              {busy ? <Loader2 size={15} className="spin" /> : 'Unlock Session'}
+            <button type="submit" className="btn btn-primary">
+              Unlock Session
             </button>
           </form>
         )}
 
         <div className="privacy-footer">
           <ShieldCheck size={14} />
-          <span>100% local on 127.0.0.1 · Previewing never sends read receipts</span>
+          <span>100% browser-only · No server · Previewing never sends read receipts</span>
         </div>
       </div>
     </main>

@@ -1,70 +1,48 @@
 # tg-focus
 
-A calm, distraction-free local web frontend for triaging Telegram—designed to reduce message overwhelm without sending accidental read receipts.
+A calm, distraction-free Telegram triage web app—**100% browser-only, zero install, zero backend**.
 
-## Quick Start (One Command)
+👉 **Open it directly:** **https://polionus.github.io/tg-focus/**
 
-Requires [uv](https://docs.astral.sh/uv/) and [Node.js](https://nodejs.org/) (used once on first launch to build the UI):
+---
 
-```bash
-git clone https://github.com/polionus/tg-focus.git
-cd tg-focus
-./start.sh
-```
+## How to Start (GUI — Zero Terminal)
 
-*(You can also run `uv run tg-focus` directly.)*
+1. Open **https://polionus.github.io/tg-focus/**.
+2. Enter your free Telegram **API ID** & **API Hash** from [my.telegram.org/apps](https://my.telegram.org/apps) (*API development tools*).
+3. Scan the live QR code in Telegram (**Settings → Devices → Link Desktop Device**).
 
-On first launch, **tg-focus** automatically installs dependencies, builds the frontend, starts the local server at **http://127.0.0.1:8787**, and opens your browser:
-
-1. Paste your free Telegram **API ID** & **API Hash** from [my.telegram.org/apps](https://my.telegram.org/apps).
-2. Scan the live QR code in Telegram (**Settings → Devices → Link Desktop Device**).
-
-### Optional: macOS Spotlight / Dock Launcher
-
-To launch **tg-focus** with one click from Spotlight (`Cmd+Space` → `tg-focus`) or your Dock—plus a global `tg-focus` terminal command:
-
-```bash
-./scripts/install-macos.sh
-```
-
-Remove the launcher anytime with `./scripts/uninstall-macos.sh` (keeps your `.env` and `data/` untouched).
+Everything connects directly from your browser to Telegram over encrypted WebSockets (`wss://` via GramJS). Your credentials, session, and Snooze/Done triage state are stored **only in your browser's `localStorage`**—there is no backend server.
 
 ---
 
 ## Features
 
-- **Calm Filters First** — Defaults to **Humans only** (hiding channels, groups, bots, Saved Messages, and deleted accounts), **Waiting on me** (unread *or* they sent the last message), and **Last 30 days** (`7d` / `30d` / `90d` / `All`).
-- **Invisible Previews (Zero Read Receipts)** — Reading any chat fetches history via Telethon without calling `send_read_acknowledge`. Messages stay unread on Telegram unless you explicitly click **Mark read**.
-- **Local Snooze & Done** — Snooze chats (`24h`, `3 days`, `7 days`) or clear stale threads locally in `data/triage.json` without touching Telegram. If a "Done" contact sends a new message later, the thread automatically resurfaces.
+- **Calm Filters First** — Opens directly to **Humans only** (hiding channels, groups, bots, Saved Messages, and deleted accounts), **Waiting on me** (unread *or* they spoke last), and **Last 30 days** (`7d` / `30d` / `90d` / `All`).
+- **Invisible Previews (Zero Read Receipts)** — Reading any chat fetches messages without sending read receipts. Messages remain unread on Telegram unless you explicitly click **Mark read**.
+- **Local Snooze & Done** — Snooze chats (`24h`, `3 days`, `7 days`) or clear stale/closed threads locally without touching Telegram. If a "Done" contact sends a new message later, the thread automatically resurfaces.
 - **Inline Replies & RTL Support** — Reply directly (including quoting specific messages) with automatic RTL/LTR direction and **Vazirmatn** + **Inter** typography for Persian, Arabic, and English.
-- **Dark & Light Themes** — Toggle between obsidian dark mode and crisp light mode from the header.
-- **Keyboard Shortcuts** — `/` to search, `j`/`k` or `↑`/`↓` to move between chats, `Enter` to send.
-- **100% Local & Private** — Binds strictly to `127.0.0.1`. Your `.env`, session file (`data/tg_focus.session`), and triage state (`data/triage.json`) stay on your machine with `chmod 600` permissions.
+- **Dark & Light Themes** — Switch themes anytime from the header.
+- **Keyboard Shortcuts** — `/` to search, `j`/`k` or `↑`/`↓` to navigate chats, `Enter` to send.
 
-## CLI Options
-
-```bash
-./start.sh --no-open       # Start without opening the browser
-./start.sh --port 9000     # Use a custom port
-./start.sh --rebuild       # Force rebuilding the frontend bundle
-```
-
-## Development
-
-Run the FastAPI backend and Vite dev server (hot reload) side by side:
+## Local Development
 
 ```bash
-# Terminal 1
-uv run tg-focus --no-open
-
-# Terminal 2
-cd frontend && npm run dev
+npm install
+npm run dev
 ```
 
-## Security Notes
+Build for production:
 
-- **Never expose `tg-focus` to the public internet.** Keep `TG_FOCUS_HOST=127.0.0.1`.
-- `.env`, `*.session`, and `data/` are excluded in `.gitignore`—never commit them.
+```bash
+npm run build
+npm run preview
+```
+
+## Privacy & Security
+
+- **No backend:** All traffic goes directly from your browser to Telegram's official MTProto WebSocket servers.
+- **Local storage only:** Your API credentials, Telegram `StringSession`, and Snooze/Done state stay in your browser's `localStorage`. Click the **Sign out** icon in the top-right corner anytime to clear your browser session.
 
 ## License
 

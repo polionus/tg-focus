@@ -1,21 +1,15 @@
-# Secrets & Telegram session files (NEVER commit)
+# Dependencies
+node_modules/
+
+# Build
+dist/
+dist-ssr/
+
+# Env & logs
 .env
 .env.*
-!.env.example
-*.session
-*.session-journal
-data/
-
-# Python
-.venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-
-# Frontend / Node
-frontend/node_modules/
-frontend/dist/
 *.log
+npm-debug.log*
 
 # OS / Editor
 .DS_Store

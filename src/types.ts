@@ -1,5 +1,5 @@
 export type AuthState =
-  | 'uninitialized'
+  | 'booting'
   | 'needs_credentials'
   | 'needs_login'
   | 'qr_waiting'
@@ -7,7 +7,7 @@ export type AuthState =
   | 'authorized';
 
 export interface AuthUser {
-  id: number;
+  id: string;
   name: string;
   username: string | null;
 }
@@ -17,7 +17,7 @@ export interface AuthStatus {
   has_credentials: boolean;
   me: AuthUser | null;
   qr_data_url: string | null;
-  qr_expires_at: string | null;
+  password_hint: string | null;
   error: string | null;
 }
 
@@ -32,7 +32,7 @@ export type DialogKind =
   | 'other';
 
 export interface DialogItem {
-  chat_id: number;
+  chat_id: string;
   title: string;
   username: string | null;
   kind: DialogKind;

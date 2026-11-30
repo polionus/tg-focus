@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   EyeOff,
   Loader2,
+  LogOut,
   Moon,
   RefreshCw,
   Search,
@@ -10,11 +11,8 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthStatus, DialogItem, FilterSettings } from './types';
-import {
-  fetchAuthStatus,
-  fetchDialogs,
-  formatRelativeTime,
-} from './lib/api';
+import { formatRelativeTime } from './lib/api';
+import { telegramService } from './lib/telegramClient';
 import {
   applyDialogFilters,
   computeStatusCounts,
@@ -58,12 +56,12 @@ function loadTheme(): 'dark' | 'light' {
 }
 
 export default function App() {
-  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [auth, setAuth] = useState<AuthStatus>(() => telegramService.getStatus());
   const [dialogs, setDialogs] = useState<DialogItem[]>([]);
   const [loadingDialogs, setLoadingDialogs] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filters, setFilters] = useState<FilterSettings>(() => loadSavedFilters());
-  const [selectedChatId, setSelectedChatId] = useState<number | null>(null);
+  const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => loadTheme());
 
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -77,11 +75,17 @@ export default function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    const unsubscribe = telegramService.subscribe(setAuth);
+    void telegramService.init();
+    return unsubscribe;
+  }, []);
+
   const loadDialogs = useCallback(async () => {
     setLoadingDialogs(true);
     setError(null);
     try {
-      const items = await fetchDialogs(200);
+      const items = await telegramService.listDialogs(200);
       setDialogs(items);
     } catch (err) {
       setError(
@@ -93,20 +97,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchAuthStatus()
-      .then(setAuth)
-      .catch((err) =>
-        setError(
-          err instanceof Error ? err.message : 'Cannot reach local backend.'
-        )
-      );
-  }, []);
-
-  useEffect(() => {
-    if (auth?.state === 'authorized') {
+    if (auth.state === 'authorized') {
       void loadDialogs();
+    } else {
+      setDialogs([]);
+      setSelectedChatId(null);
     }
-  }, [auth?.state, loadDialogs]);
+  }, [auth.state, loadDialogs]);
 
   const handleFiltersChange = (next: FilterSettings) => {
     setFilters(next);
@@ -148,7 +145,6 @@ export default function App() {
     }
   }, [filteredDialogs, selectedChatId]);
 
-  // Keyboard shortcuts: "/" focuses filter search, j/k or Up/Down navigate chats
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -185,26 +181,22 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [filteredDialogs, selectedChatId]);
 
-  const handleDialogPatched = (chatId: number, patch: Partial<DialogItem>) => {
+  const handleDialogPatched = (chatId: string, patch: Partial<DialogItem>) => {
     setDialogs((prev) =>
       prev.map((d) => (d.chat_id === chatId ? { ...d, ...patch } : d))
     );
   };
 
-  if (!auth) {
+  if (auth.state === 'booting') {
     return (
       <div className="boot-screen">
-        {error ? (
-          <div className="error-pill">{error}</div>
-        ) : (
-          <Loader2 size={24} className="spin accent-icon" />
-        )}
+        <Loader2 size={24} className="spin accent-icon" />
       </div>
     );
   }
 
   if (auth.state !== 'authorized') {
-    return <AuthView status={auth} onStatusChange={setAuth} />;
+    return <AuthView status={auth} />;
   }
 
   return (
@@ -273,6 +265,16 @@ export default function App() {
             >
               <RefreshCw size={13} className={loadingDialogs ? 'spin' : ''} />
               <span>Sync</span>
+            </button>
+
+            <button
+              type="button"
+              className="icon-pill-btn"
+              onClick={() => void telegramService.logout(false)}
+              title="Sign out (clears browser session)"
+              aria-label="Sign out"
+            >
+              <LogOut size={14} />
             </button>
           </div>
         </div>
