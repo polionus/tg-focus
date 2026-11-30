@@ -1,4 +1,11 @@
-import { Archive, RotateCcw, Search, User, Users, Megaphone, Layers, X } from 'lucide-react';
+import {
+  Archive,
+  Layers,
+  Megaphone,
+  RotateCcw,
+  User,
+  Users,
+} from 'lucide-react';
 import type {
   FilterSettings,
   KindFilter,
@@ -24,7 +31,7 @@ const TIME_OPTIONS: Array<{ id: TimeWindowFilter; label: string }> = [
   { id: '7d', label: '7d' },
   { id: '30d', label: '30d' },
   { id: '90d', label: '90d' },
-  { id: 'all', label: 'All time' },
+  { id: 'all', label: 'All' },
 ];
 
 const STATUS_TABS: Array<{ id: StatusFilter; label: string }> = [
@@ -55,79 +62,7 @@ export function FilterBar({ filters, counts, onChange }: FilterBarProps) {
   };
 
   return (
-    <div className="controls-stack">
-      <div className="filter-row">
-        <div className="search-box">
-          <Search size={15} className="muted-icon" aria-hidden="true" />
-          <input
-            type="search"
-            placeholder="Filter by person or message..."
-            value={filters.query}
-            onChange={(e) => update({ query: e.target.value })}
-            aria-label="Filter chats"
-            dir="auto"
-          />
-          {filters.query && (
-            <button
-              type="button"
-              className="clear-inline-btn"
-              onClick={() => update({ query: '' })}
-              aria-label="Clear filter search"
-            >
-              <X size={13} />
-            </button>
-          )}
-        </div>
-
-        <div className="pill-group" role="group" aria-label="Chat type">
-          {KIND_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              className={`pill-btn ${filters.kind === opt.id ? 'is-accent' : ''}`}
-              onClick={() => update({ kind: opt.id })}
-            >
-              {renderKindIcon(opt.id)}
-              <span>{opt.label}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="pill-group" role="group" aria-label="Time window">
-          {TIME_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              className={`pill-btn ${filters.timeWindow === opt.id ? 'is-active' : ''}`}
-              onClick={() => update({ timeWindow: opt.id })}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          className={`pill-btn ${filters.hideArchived ? 'is-active' : ''}`}
-          onClick={() => update({ hideArchived: !filters.hideArchived })}
-          aria-pressed={filters.hideArchived}
-        >
-          <Archive size={13} />
-          <span>Hide archived</span>
-        </button>
-
-        {isModified && (
-          <button
-            type="button"
-            className="btn-reset"
-            onClick={() => onChange(DEFAULT_FILTERS)}
-          >
-            <RotateCcw size={13} />
-            Reset
-          </button>
-        )}
-      </div>
-
+    <div className="controls-bar">
       <div className="status-tabs" role="tablist" aria-label="Inbox triage bucket">
         {STATUS_TABS.map((tab) => (
           <button
@@ -142,6 +77,58 @@ export function FilterBar({ filters, counts, onChange }: FilterBarProps) {
             <span className="tab-count">{counts[tab.id]}</span>
           </button>
         ))}
+      </div>
+
+      <div className="filter-segments">
+        <div className="segmented" role="group" aria-label="Chat type">
+          {KIND_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`seg-btn ${filters.kind === opt.id ? 'is-active' : ''}`}
+              onClick={() => update({ kind: opt.id })}
+            >
+              {renderKindIcon(opt.id)}
+              <span>{opt.label}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="segmented" role="group" aria-label="Time window">
+          {TIME_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`seg-btn ${filters.timeWindow === opt.id ? 'is-active' : ''}`}
+              onClick={() => update({ timeWindow: opt.id })}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className={`toggle-chip ${filters.hideArchived ? 'is-active' : ''}`}
+          onClick={() => update({ hideArchived: !filters.hideArchived })}
+          aria-pressed={filters.hideArchived}
+          title="Hide archived Telegram chats"
+        >
+          <Archive size={13} />
+          <span>No archived</span>
+        </button>
+
+        {isModified && (
+          <button
+            type="button"
+            className="btn-reset"
+            onClick={() => onChange(DEFAULT_FILTERS)}
+            title="Reset filters"
+          >
+            <RotateCcw size={13} />
+            <span>Reset</span>
+          </button>
+        )}
       </div>
     </div>
   );

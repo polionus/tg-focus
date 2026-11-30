@@ -1,24 +1,35 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
 import {
   Check,
   CheckCheck,
   Clock,
   CornerUpLeft,
   EyeOff,
+  FileText,
+  Image,
   Inbox,
   Loader2,
+  Mic,
   Paperclip,
   Send,
+  Video,
   X,
 } from 'lucide-react';
 import type { DialogItem, MessageItem } from '../types';
 import {
   fetchMessagesInvisible,
-  formatMessageTimestamp,
   markChatRead,
   sendReply,
   updateChatTriage,
 } from '../lib/api';
+import { getAvatarStyle, getInitials } from '../lib/avatar';
 
 interface ChatPreviewProps {
   dialog: DialogItem;
@@ -26,8 +37,54 @@ interface ChatPreviewProps {
 }
 
 function buildSnoozeIso(hoursFromNow: number): string {
-  const target = new Date(Date.now() + hoursFromNow * 3600 * 1000);
-  return target.toISOString();
+  return new Date(Date.now() + hoursFromNow * 3600 * 1000).toISOString();
+}
+
+function getDayKey(isoDate: string | null): string {
+  if (!isoDate) return '';
+  const d = new Date(isoDate);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function formatDayLabel(isoDate: string | null): string {
+  if (!isoDate) return '';
+  const d = new Date(isoDate);
+  if (Number.isNaN(d.getTime())) return '';
+
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfMsg = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round(
+    (startOfToday.getTime() - startOfMsg.getTime()) / 86400000
+  );
+
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    ...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+  }).format(d);
+}
+
+function formatClockTime(isoDate: string | null): string {
+  if (!isoDate) return '';
+  const d = new Date(isoDate);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(d);
+}
+
+function renderMediaIcon(label: string) {
+  const lower = label.toLowerCase();
+  if (lower.startsWith('voice') || lower.startsWith('audio')) return <Mic size={13} />;
+  if (lower.startsWith('photo')) return <Image size={13} />;
+  if (lower.startsWith('video')) return <Video size={13} />;
+  if (lower.startsWith('file')) return <FileText size={13} />;
+  return <Paperclip size={13} />;
 }
 
 export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
@@ -42,6 +99,30 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const snoozeRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const avatarStyle = useMemo(() => getAvatarStyle(dialog.chat_id), [dialog.chat_id]);
+
+  // Close snooze menu on outside click
+  useEffect(() => {
+    if (!snoozeOpen) return;
+    const onClick = (e: MouseEvent) => {
+      if (snoozeRef.current && !snoozeRef.current.contains(e.target as Node)) {
+        setSnoozeOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onClick);
+    return () => window.removeEventListener('mousedown', onClick);
+  }, [snoozeOpen]);
+
+  // Auto-resize composer textarea cleanly
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  }, [draft]);
 
   useEffect(() => {
     let cancelled = false;
@@ -53,15 +134,11 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
 
     fetchMessagesInvisible(dialog.chat_id, 30)
       .then((items) => {
-        if (!cancelled) {
-          setMessages(items);
-        }
+        if (!cancelled) setMessages(items);
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(
-            err instanceof Error ? err.message : 'Failed to load messages.'
-          );
+          setError(err instanceof Error ? err.message : 'Failed to load messages.');
         }
       })
       .finally(() => {
@@ -78,6 +155,11 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
       bottomRef.current?.scrollIntoView({ behavior: 'auto' });
     }
   }, [loading, messages.length]);
+
+  const flashNotice = (text: string) => {
+    setStatusNotice(text);
+    window.setTimeout(() => setStatusNotice(null), 2200);
+  };
 
   const handleSend = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -100,8 +182,7 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
         triage_status: null,
         snoozed_until: null,
       });
-      setStatusNotice('Sent');
-      window.setTimeout(() => setStatusNotice(null), 2200);
+      flashNotice('Sent');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send reply.');
     } finally {
@@ -173,8 +254,7 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
         unread_count: 0,
         waiting_on_me: !dialog.last_sender_is_me,
       });
-      setStatusNotice('Marked read on Telegram');
-      window.setTimeout(() => setStatusNotice(null), 2200);
+      flashNotice('Marked read');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to mark read.');
     } finally {
@@ -188,17 +268,33 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
   return (
     <section className="preview-pane" aria-label={`Preview of ${dialog.title}`}>
       <header className="preview-header">
-        <div className="preview-identity">
-          <h2 className="preview-title" dir="auto">
-            {dialog.title}
-          </h2>
-          <div className="preview-subtitle">
-            {dialog.username && <span>@{dialog.username}</span>}
-            <span className="invisible-badge" title="Previewing never sends a read receipt">
-              <EyeOff size={12} />
-              Invisible preview
-            </span>
-            {statusNotice && <span className="notice-badge">{statusNotice}</span>}
+        <div className="preview-identity-wrap">
+          <div
+            className="avatar avatar--md"
+            style={{
+              background: avatarStyle.bg,
+              color: avatarStyle.fg,
+              borderColor: avatarStyle.border,
+            }}
+            aria-hidden="true"
+          >
+            {getInitials(dialog.title)}
+          </div>
+          <div className="preview-identity">
+            <h2 className="preview-title" dir="auto">
+              {dialog.title}
+            </h2>
+            <div className="preview-subtitle">
+              {dialog.username && <span className="handle">@{dialog.username}</span>}
+              <span
+                className="invisible-badge"
+                title="Previewing never sends a read receipt"
+              >
+                <EyeOff size={11} />
+                Invisible preview
+              </span>
+              {statusNotice && <span className="notice-badge">{statusNotice}</span>}
+            </div>
           </div>
         </div>
 
@@ -220,7 +316,7 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
             </button>
           )}
 
-          <div className="snooze-wrap">
+          <div className="snooze-wrap" ref={snoozeRef}>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -236,21 +332,24 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
                   role="menuitem"
                   onClick={() => void handleSnooze(24)}
                 >
-                  Tomorrow (24h)
+                  <span>Tomorrow</span>
+                  <span className="menu-hint">24h</span>
                 </button>
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => void handleSnooze(72)}
                 >
-                  In 3 days
+                  <span>In 3 days</span>
+                  <span className="menu-hint">72h</span>
                 </button>
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => void handleSnooze(168)}
                 >
-                  Next week (7d)
+                  <span>Next week</span>
+                  <span className="menu-hint">7d</span>
                 </button>
               </div>
             )}
@@ -268,12 +367,12 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
           ) : (
             <button
               type="button"
-              className="btn btn-secondary btn-sm"
+              className="btn btn-done btn-sm"
               onClick={handleMarkDone}
               title="Clear locally without sending a read receipt; reappears if they message again"
             >
               <Check size={14} />
-              <span>Done / Let go</span>
+              <span>Done</span>
             </button>
           )}
         </div>
@@ -291,95 +390,139 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
           <div className="messages-empty">No recent messages in this chat.</div>
         ) : (
           <div className="messages-list">
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`msg-row ${msg.is_me ? 'is-me' : 'is-them'}`}
-              >
-                <div className="msg-bubble">
-                  {!msg.is_me && dialog.kind !== 'human' && msg.sender_name && (
-                    <div className="msg-sender" dir="auto">
-                      {msg.sender_name}
+            {messages.map((msg, idx) => {
+              const prev = idx > 0 ? messages[idx - 1] : null;
+              const next = idx < messages.length - 1 ? messages[idx + 1] : null;
+              const dayKey = getDayKey(msg.date);
+              const prevDayKey = prev ? getDayKey(prev.date) : '';
+              const nextDayKey = next ? getDayKey(next.date) : '';
+              const showDayDivider = dayKey !== '' && dayKey !== prevDayKey;
+
+              const groupedWithPrev =
+                !showDayDivider &&
+                prev !== null &&
+                prev.is_me === msg.is_me &&
+                prev.sender_name === msg.sender_name;
+              const groupedWithNext =
+                next !== null &&
+                dayKey === nextDayKey &&
+                next.is_me === msg.is_me &&
+                next.sender_name === msg.sender_name;
+
+              const clusterClass = groupedWithPrev
+                ? groupedWithNext
+                  ? 'is-mid'
+                  : 'is-last'
+                : groupedWithNext
+                  ? 'is-first'
+                  : 'is-single';
+
+              return (
+                <div key={msg.id}>
+                  {showDayDivider && (
+                    <div className="day-divider">
+                      <span>{formatDayLabel(msg.date)}</span>
                     </div>
                   )}
 
-                  {msg.reply_preview && (
-                    <div className="msg-reply-quote" dir="auto">
-                      {msg.reply_preview}
+                  <div
+                    className={`msg-row ${msg.is_me ? 'is-me' : 'is-them'} ${clusterClass}`}
+                  >
+                    <div className="msg-bubble">
+                      {!msg.is_me &&
+                        !groupedWithPrev &&
+                        dialog.kind !== 'human' &&
+                        msg.sender_name && (
+                          <div className="msg-sender" dir="auto">
+                            {msg.sender_name}
+                          </div>
+                        )}
+
+                      {msg.reply_preview && (
+                        <div className="msg-reply-quote" dir="auto">
+                          {msg.reply_preview}
+                        </div>
+                      )}
+
+                      {msg.media_label && (
+                        <div className="msg-media-chip">
+                          {renderMediaIcon(msg.media_label)}
+                          <span>{msg.media_label}</span>
+                        </div>
+                      )}
+
+                      {msg.text && (
+                        <p className="msg-text" dir="auto">
+                          {msg.text}
+                        </p>
+                      )}
+
+                      <div className="msg-footer">
+                        <span className="msg-time">
+                          {formatClockTime(msg.date)}
+                        </span>
+                        <button
+                          type="button"
+                          className="msg-reply-btn"
+                          onClick={() => {
+                            setReplyTo(msg);
+                            textareaRef.current?.focus();
+                          }}
+                          title="Reply to this message"
+                        >
+                          <CornerUpLeft size={12} />
+                        </button>
+                      </div>
                     </div>
-                  )}
-
-                  {msg.media_label && (
-                    <div className="msg-media-chip">
-                      <Paperclip size={12} />
-                      <span>{msg.media_label}</span>
-                    </div>
-                  )}
-
-                  {msg.text && (
-                    <p className="msg-text" dir="auto">
-                      {msg.text}
-                    </p>
-                  )}
-
-                  <div className="msg-footer">
-                    <span className="msg-time">
-                      {formatMessageTimestamp(msg.date)}
-                    </span>
-                    <button
-                      type="button"
-                      className="msg-reply-btn"
-                      onClick={() => setReplyTo(msg)}
-                      title="Reply to this message"
-                    >
-                      <CornerUpLeft size={12} />
-                    </button>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             <div ref={bottomRef} />
           </div>
         )}
       </div>
 
-      <form className="composer" onSubmit={handleSend}>
-        {replyTo && (
-          <div className="composer-reply-bar">
-            <CornerUpLeft size={13} className="accent-icon" />
-            <span className="composer-reply-text" dir="auto">
-              Replying to: {replyTo.text.slice(0, 80) || replyTo.media_label || 'message'}
-            </span>
+      <div className="composer-dock">
+        <form className="composer-shell" onSubmit={handleSend}>
+          {replyTo && (
+            <div className="composer-reply-bar">
+              <CornerUpLeft size={13} className="accent-icon" />
+              <span className="composer-reply-text" dir="auto">
+                {replyTo.text.slice(0, 90) || replyTo.media_label || 'message'}
+              </span>
+              <button
+                type="button"
+                className="clear-inline-btn"
+                onClick={() => setReplyTo(null)}
+                aria-label="Cancel reply quote"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          <div className="composer-row">
+            <textarea
+              ref={textareaRef}
+              className="composer-input"
+              rows={1}
+              placeholder={`Reply to ${dialog.title}...`}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={handleKeyDown}
+              dir="auto"
+            />
             <button
-              type="button"
-              className="clear-inline-btn"
-              onClick={() => setReplyTo(null)}
-              aria-label="Cancel reply quote"
+              type="submit"
+              className="composer-send-btn"
+              disabled={!draft.trim() || sending}
+              aria-label="Send reply"
             >
-              <X size={13} />
+              {sending ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
             </button>
           </div>
-        )}
-        <div className="composer-row">
-          <textarea
-            className="composer-input"
-            rows={1}
-            placeholder="Write a calm reply... (Enter to send, Shift+Enter for newline)"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={handleKeyDown}
-            dir="auto"
-          />
-          <button
-            type="submit"
-            className="btn btn-primary composer-send-btn"
-            disabled={!draft.trim() || sending}
-          >
-            {sending ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
-            <span>Send</span>
-          </button>
-        </div>
-      </form>
+        </form>
+      </div>
     </section>
   );
 }

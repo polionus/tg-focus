@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { EyeOff, Loader2, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  EyeOff,
+  Loader2,
+  Moon,
+  RefreshCw,
+  Search,
+  Sun,
+  X,
+} from 'lucide-react';
 import type { AuthStatus, DialogItem, FilterSettings } from './types';
 import {
   fetchAuthStatus,
@@ -11,11 +20,13 @@ import {
   computeStatusCounts,
   DEFAULT_FILTERS,
 } from './lib/filters';
+import { getAvatarStyle, getInitials } from './lib/avatar';
 import { AuthView } from './components/AuthView';
 import { ChatPreview } from './components/ChatPreview';
 import { FilterBar } from './components/FilterBar';
 
 const FILTERS_STORAGE_KEY = 'tg_focus_filters_v1';
+const THEME_STORAGE_KEY = 'tg_focus_theme_v1';
 
 function loadSavedFilters(): FilterSettings {
   try {
@@ -37,6 +48,15 @@ function loadSavedFilters(): FilterSettings {
   }
 }
 
+function loadTheme(): 'dark' | 'light' {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
 export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [dialogs, setDialogs] = useState<DialogItem[]>([]);
@@ -44,6 +64,18 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [filters, setFilters] = useState<FilterSettings>(() => loadSavedFilters());
   const [selectedChatId, setSelectedChatId] = useState<number | null>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => loadTheme());
+
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
 
   const loadDialogs = useCallback(async () => {
     setLoadingDialogs(true);
@@ -103,7 +135,6 @@ export default function App() {
     [dialogs, selectedChatId]
   );
 
-  // Auto-advance selection if the current chat leaves the active filtered list
   useEffect(() => {
     if (filteredDialogs.length === 0) {
       setSelectedChatId(null);
@@ -115,6 +146,43 @@ export default function App() {
     if (!stillVisible) {
       setSelectedChatId(filteredDialogs[0].chat_id);
     }
+  }, [filteredDialogs, selectedChatId]);
+
+  // Keyboard shortcuts: "/" focuses filter search, j/k or Up/Down navigate chats
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
+      if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+
+      if (
+        (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') &&
+        filteredDialogs.length > 0
+      ) {
+        e.preventDefault();
+        const currentIndex = filteredDialogs.findIndex(
+          (d) => d.chat_id === selectedChatId
+        );
+        const delta = e.key === 'j' || e.key === 'ArrowDown' ? 1 : -1;
+        const nextIndex =
+          currentIndex === -1
+            ? 0
+            : Math.max(0, Math.min(filteredDialogs.length - 1, currentIndex + delta));
+        setSelectedChatId(filteredDialogs[nextIndex].chat_id);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [filteredDialogs, selectedChatId]);
 
   const handleDialogPatched = (chatId: number, patch: Partial<DialogItem>) => {
@@ -151,11 +219,52 @@ export default function App() {
             )}
           </div>
 
+          <div className="header-search">
+            <Search size={14} className="muted-icon" aria-hidden="true" />
+            <input
+              ref={searchRef}
+              type="search"
+              placeholder="Search people or previews..."
+              value={filters.query}
+              onChange={(e) =>
+                handleFiltersChange({ ...filters, query: e.target.value })
+              }
+              aria-label="Filter chats"
+              dir="auto"
+            />
+            {filters.query ? (
+              <button
+                type="button"
+                className="clear-inline-btn"
+                onClick={() => handleFiltersChange({ ...filters, query: '' })}
+                aria-label="Clear search"
+              >
+                <X size={13} />
+              </button>
+            ) : (
+              <kbd className="search-kbd">/</kbd>
+            )}
+          </div>
+
           <div className="top-bar-right">
-            <span className="quiet-pill" title="Reading chats never sends a read receipt">
-              <EyeOff size={13} />
-              <span>No read receipts</span>
+            <span
+              className="quiet-pill"
+              title="Reading chats never sends a read receipt"
+            >
+              <EyeOff size={12} />
+              <span>Stealth preview</span>
             </span>
+
+            <button
+              type="button"
+              className="icon-pill-btn"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            >
+              {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
+
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -163,7 +272,7 @@ export default function App() {
               disabled={loadingDialogs}
             >
               <RefreshCw size={13} className={loadingDialogs ? 'spin' : ''} />
-              <span>Refresh</span>
+              <span>Sync</span>
             </button>
           </div>
         </div>
@@ -181,11 +290,11 @@ export default function App() {
         <aside className="chat-list-pane" aria-label="Filtered chats">
           <div className="list-meta">
             <span>
-              Showing <strong>{filteredDialogs.length}</strong>{' '}
-              {filteredDialogs.length === 1 ? 'chat' : 'chats'}
+              <strong>{filteredDialogs.length}</strong>{' '}
+              {filteredDialogs.length === 1 ? 'conversation' : 'conversations'}
             </span>
             <span className="list-meta-muted">
-              of {dialogs.length} scanned
+              {dialogs.length} scanned
             </span>
           </div>
 
@@ -196,16 +305,18 @@ export default function App() {
             </div>
           ) : filteredDialogs.length === 0 ? (
             <div className="list-empty">
+              <CheckCircle2 size={28} className="empty-calm-icon" />
               <p className="list-empty-title">All clear here.</p>
               <p className="list-empty-sub">
-                No chats match your current filter. Widen the time window or
-                switch tabs to inspect older threads.
+                Nothing needs your attention in this view. Widen the time window
+                or switch tabs to look further back.
               </p>
             </div>
           ) : (
             <div className="chat-list">
               {filteredDialogs.map((dialog) => {
                 const isSelected = dialog.chat_id === selectedChatId;
+                const avatarStyle = getAvatarStyle(dialog.chat_id);
                 return (
                   <button
                     key={dialog.chat_id}
@@ -213,35 +324,55 @@ export default function App() {
                     className={`chat-row ${isSelected ? 'is-selected' : ''}`}
                     onClick={() => setSelectedChatId(dialog.chat_id)}
                   >
-                    <div className="chat-row-top">
-                      <span className="chat-row-title" dir="auto">
-                        {dialog.title}
-                      </span>
-                      <span className="chat-row-time">
-                        {formatRelativeTime(dialog.last_message_date)}
-                      </span>
+                    <div
+                      className="avatar avatar--sm"
+                      style={{
+                        background: avatarStyle.bg,
+                        color: avatarStyle.fg,
+                        borderColor: avatarStyle.border,
+                      }}
+                      aria-hidden="true"
+                    >
+                      {getInitials(dialog.title)}
                     </div>
 
-                    <p className="chat-row-preview" dir="auto">
-                      {dialog.last_sender_is_me ? 'You: ' : ''}
-                      {dialog.last_message_preview || 'No text preview'}
-                    </p>
-
-                    <div className="chat-row-tags">
-                      {dialog.unread_count > 0 && (
-                        <span className="soft-tag is-accent">
-                          {dialog.unread_count} unread
+                    <div className="chat-row-content">
+                      <div className="chat-row-top">
+                        <span className="chat-row-title" dir="auto">
+                          {dialog.title}
                         </span>
-                      )}
-                      {dialog.unread_count === 0 && dialog.waiting_on_me && (
-                        <span className="soft-tag">their turn last</span>
-                      )}
-                      {dialog.triage_status === 'snoozed' && (
-                        <span className="soft-tag">snoozed</span>
-                      )}
-                      {dialog.triage_status === 'done' && (
-                        <span className="soft-tag">done</span>
-                      )}
+                        <span className="chat-row-time">
+                          {formatRelativeTime(dialog.last_message_date)}
+                        </span>
+                      </div>
+
+                      <p className="chat-row-preview" dir="auto">
+                        {dialog.last_sender_is_me && (
+                          <span className="preview-you">You: </span>
+                        )}
+                        {dialog.last_message_preview || 'No text preview'}
+                      </p>
+
+                      <div className="chat-row-indicators">
+                        {dialog.unread_count > 0 ? (
+                          <span className="status-pill is-unread">
+                            <span className="status-dot" />
+                            {dialog.unread_count} unread
+                          </span>
+                        ) : dialog.waiting_on_me ? (
+                          <span className="status-pill is-waiting">
+                            <span className="status-dot" />
+                            waiting on you
+                          </span>
+                        ) : null}
+
+                        {dialog.triage_status === 'snoozed' && (
+                          <span className="status-pill">snoozed</span>
+                        )}
+                        {dialog.triage_status === 'done' && (
+                          <span className="status-pill">done</span>
+                        )}
+                      </div>
                     </div>
                   </button>
                 );
@@ -257,10 +388,11 @@ export default function App() {
           />
         ) : (
           <section className="preview-empty">
-            <p className="preview-empty-title">Nothing waiting right now.</p>
+            <CheckCircle2 size={32} className="empty-calm-icon" />
+            <p className="preview-empty-title">Quiet inbox.</p>
             <p className="preview-empty-sub">
-              Pick a chat on the left to preview it invisibly without sending a
-              read receipt.
+              Pick a conversation on the left to preview it invisibly without
+              sending a read receipt.
             </p>
           </section>
         )}
