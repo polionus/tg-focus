@@ -48,6 +48,16 @@ export interface DialogItem {
   snoozed_until: string | null;
 }
 
+export interface AudioMediaInfo {
+  is_voice: boolean;
+  duration: number;
+  mime_type: string;
+  title: string | null;
+  performer: string | null;
+  size: number;
+  waveform: number[] | null;
+}
+
 export interface MessageItem {
   id: number;
   date: string | null;
@@ -55,6 +65,7 @@ export interface MessageItem {
   is_me: boolean;
   sender_name: string;
   media_label: string | null;
+  audio: AudioMediaInfo | null;
   reply_to_id: number | null;
   reply_preview: string | null;
 }

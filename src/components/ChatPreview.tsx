@@ -30,6 +30,7 @@ import {
   snoozeChatLocally,
 } from '../lib/triageStore';
 import { getAvatarStyle, getInitials } from '../lib/avatar';
+import { VoiceNotePlayer } from './VoiceNotePlayer';
 
 interface ChatPreviewProps {
   dialog: DialogItem;
@@ -403,7 +404,7 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
                   : 'is-single';
 
               return (
-                <div key={msg.id}>
+                <div key={`${dialog.chat_id}:${msg.id}`}>
                   {showDayDivider && (
                     <div className="day-divider">
                       <span>{formatDayLabel(msg.date)}</span>
@@ -429,12 +430,18 @@ export function ChatPreview({ dialog, onDialogPatched }: ChatPreviewProps) {
                         </div>
                       )}
 
-                      {msg.media_label && (
+                      {msg.audio ? (
+                        <VoiceNotePlayer
+                          chatId={dialog.chat_id}
+                          messageId={msg.id}
+                          audio={msg.audio}
+                        />
+                      ) : msg.media_label ? (
                         <div className="msg-media-chip">
                           {renderMediaIcon(msg.media_label)}
                           <span>{msg.media_label}</span>
                         </div>
-                      )}
+                      ) : null}
 
                       {msg.text && (
                         <p className="msg-text" dir="auto">

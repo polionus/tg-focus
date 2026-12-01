@@ -3,12 +3,14 @@ import { Api, TelegramClient } from 'telegram';
 import { Logger, LogLevel } from 'telegram/extensions/Logger';
 import { StringSession } from 'telegram/sessions';
 import type {
+  AudioMediaInfo,
   AuthStatus,
   AuthUser,
   DialogItem,
   DialogKind,
   MessageItem,
 } from '../types';
+import { clearAudioCache } from './audioPlayback';
 import { computeSrpPasswordCheck } from './srp';
 import { clearChatTriageLocally, getEffectiveTriage } from './triageStore';
 
@@ -77,6 +79,82 @@ function formatDurationSec(seconds: number | undefined): string {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function decodeTelegramWaveform(raw: Uint8Array | undefined): number[] | null {
+  if (!raw || raw.length === 0) return null;
+  const sampleCount = Math.floor((raw.length * 8) / 5);
+  if (sampleCount <= 0) return null;
+
+  const samples: number[] = [];
+  for (let i = 0; i < sampleCount; i += 1) {
+    const bitPos = i * 5;
+    const byteIndex = Math.floor(bitPos / 8);
+    const bitOffset = bitPos % 8;
+    let val = (raw[byteIndex] >> bitOffset) & 0x1f;
+    if (bitOffset > 3 && byteIndex + 1 < raw.length) {
+      val |= (raw[byteIndex + 1] << (8 - bitOffset)) & 0x1f;
+    }
+    samples.push(Math.min(1, val / 31));
+  }
+  return samples;
+}
+
+function toSafeNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'bigint') return Number(value);
+  if (value && typeof value === 'object' && 'toString' in value) {
+    const parsed = Number(String(value));
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function extractAudioInfo(msg: Api.Message | undefined): AudioMediaInfo | null {
+  const media = msg?.media;
+  if (
+    !(media instanceof Api.MessageMediaDocument) ||
+    !(media.document instanceof Api.Document)
+  ) {
+    return null;
+  }
+  const doc = media.document;
+  let filename: string | null = null;
+  let audioAttr: Api.DocumentAttributeAudio | null = null;
+
+  for (const attr of doc.attributes ?? []) {
+    if (attr instanceof Api.DocumentAttributeAudio) {
+      audioAttr = attr;
+    } else if (attr instanceof Api.DocumentAttributeFilename) {
+      filename = attr.fileName;
+    }
+  }
+
+  if (audioAttr) {
+    return {
+      is_voice: Boolean(audioAttr.voice),
+      duration: audioAttr.duration ?? 0,
+      mime_type: doc.mimeType || (audioAttr.voice ? 'audio/ogg' : 'audio/mpeg'),
+      title: audioAttr.title || filename || null,
+      performer: audioAttr.performer || null,
+      size: toSafeNumber(doc.size),
+      waveform: decodeTelegramWaveform(audioAttr.waveform),
+    };
+  }
+
+  if (doc.mimeType && doc.mimeType.toLowerCase().startsWith('audio/')) {
+    return {
+      is_voice: false,
+      duration: 0,
+      mime_type: doc.mimeType,
+      title: filename || null,
+      performer: null,
+      size: toSafeNumber(doc.size),
+      waveform: null,
+    };
+  }
+
+  return null;
 }
 
 function describeMedia(msg: Api.Message | undefined): string | null {
@@ -157,6 +235,11 @@ class BrowserTelegramService {
   private client: TelegramClient | null = null;
   private me: AuthUser | null = null;
   private inputEntities = new Map<string, Api.TypeInputPeer>();
+  private messageCache = new Map<string, Api.Message>();
+  private inFlightAudioDownloads = new Map<
+    string,
+    Promise<{ bytes: Uint8Array; mimeType: string }>
+  >();
   private listeners = new Set<(status: AuthStatus) => void>();
 
   private status: AuthStatus = {
@@ -583,6 +666,9 @@ class BrowserTelegramService {
       this.client = null;
     }
     this.inputEntities.clear();
+    this.messageCache.clear();
+    this.inFlightAudioDownloads.clear();
+    clearAudioCache();
     this.me = null;
     saveSessionString('');
     if (clearCredentials) {
@@ -701,7 +787,10 @@ class BrowserTelegramService {
 
     const byId = new Map<number, Api.Message>();
     for (const msg of fetched) {
-      if (msg) byId.set(msg.id, msg);
+      if (msg) {
+        byId.set(msg.id, msg);
+        this.rememberMessage(chatId, msg);
+      }
     }
 
     const chronological = [...fetched].reverse();
@@ -735,12 +824,132 @@ class BrowserTelegramService {
         is_me: Boolean(msg.out),
         sender_name: senderName,
         media_label: describeMedia(msg),
+        audio: extractAudioInfo(msg),
         reply_to_id: replyToId,
         reply_preview: replyPreview,
       });
     }
 
     return items;
+  }
+
+  private rememberMessage(chatId: string, msg: Api.Message): void {
+    const key = `${chatId}:${msg.id}`;
+    this.messageCache.delete(key);
+    this.messageCache.set(key, msg);
+    while (this.messageCache.size > 400) {
+      const oldestKey = this.messageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.messageCache.delete(oldestKey);
+    }
+  }
+
+  private async fetchSingleMessageInvisible(
+    chatId: string,
+    messageId: number
+  ): Promise<Api.Message> {
+    const client = this.requireClient();
+    const peer = this.inputEntities.get(chatId) ?? chatId;
+    const fetched = await client.getMessages(peer, { ids: [messageId] });
+    const msg = fetched.find((m): m is Api.Message => Boolean(m));
+    if (!msg) {
+      throw new Error('Audio message is no longer available.');
+    }
+    this.rememberMessage(chatId, msg);
+    return msg;
+  }
+
+  private async downloadDocumentBytes(
+    client: TelegramClient,
+    doc: Api.Document,
+    onProgress?: (ratio: number) => void
+  ): Promise<Uint8Array> {
+    const totalBytes = toSafeNumber(doc.size);
+    const targetDc =
+      doc.dcId && doc.dcId !== client.session.dcId ? doc.dcId : undefined;
+
+    const raw = await client.downloadFile(
+      new Api.InputDocumentFileLocation({
+        id: doc.id,
+        accessHash: doc.accessHash,
+        fileReference: doc.fileReference,
+        thumbSize: '',
+      }),
+      {
+        dcId: targetDc,
+        fileSize: doc.size,
+        progressCallback: onProgress
+          ? (downloaded, total) => {
+              const dl = toSafeNumber(downloaded);
+              const tot = toSafeNumber(total) || totalBytes;
+              if (tot > 0) {
+                onProgress(Math.max(0, Math.min(1, dl / tot)));
+              }
+            }
+          : undefined,
+      }
+    );
+
+    if (!raw || typeof raw === 'string') {
+      throw new Error('Could not download audio data from Telegram.');
+    }
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+
+  /**
+   * Stealth download of a voice note or audio document via upload.getFile.
+   * NEVER sends read receipts or listened notifications (does not call readMessageContents).
+   */
+  async downloadMessageAudio(
+    chatId: string,
+    messageId: number,
+    onProgress?: (ratio: number) => void
+  ): Promise<{ bytes: Uint8Array; mimeType: string }> {
+    const key = `${chatId}:${messageId}`;
+    const existing = this.inFlightAudioDownloads.get(key);
+    if (existing) return existing;
+
+    const task = (async () => {
+      const client = this.requireClient();
+      let msg =
+        this.messageCache.get(key) ??
+        (await this.fetchSingleMessageInvisible(chatId, messageId));
+
+      const getDocument = (m: Api.Message): Api.Document => {
+        if (
+          m.media instanceof Api.MessageMediaDocument &&
+          m.media.document instanceof Api.Document
+        ) {
+          return m.media.document;
+        }
+        throw new Error('Message does not contain playable audio.');
+      };
+
+      let doc = getDocument(msg);
+      try {
+        const bytes = await this.downloadDocumentBytes(client, doc, onProgress);
+        return { bytes, mimeType: doc.mimeType || 'audio/ogg' };
+      } catch (err) {
+        const code = getErrorCode(err);
+        if (/FILE_REFERENCE/i.test(code)) {
+          // Refresh expired fileReference silently and retry once.
+          msg = await this.fetchSingleMessageInvisible(chatId, messageId);
+          doc = getDocument(msg);
+          const bytes = await this.downloadDocumentBytes(client, doc, onProgress);
+          return { bytes, mimeType: doc.mimeType || 'audio/ogg' };
+        }
+        throw err;
+      }
+    })();
+
+    this.inFlightAudioDownloads.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.inFlightAudioDownloads.get(key) === task) {
+        this.inFlightAudioDownloads.delete(key);
+      }
+    }
   }
 
   async sendReply(
@@ -768,6 +977,7 @@ class BrowserTelegramService {
       is_me: true,
       sender_name: this.me?.name ?? 'You',
       media_label: null,
+      audio: null,
       reply_to_id: replyTo ?? null,
       reply_preview: null,
     };
